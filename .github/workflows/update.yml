@@ -3,7 +3,10 @@ name: update
 
 on:
   schedule:
-    - cron: '0 20 * * *'
+    - cron: '0 20 * * *' # 05:00 KST
+    # 예비: GitHub는 예약 실행을 몇 시간씩 미루거나 건너뛰기도 함 (12/4 누락).
+    # 그날 이미 갱신됐으면 아래 '오늘 갱신 여부' 단계에서 바로 끝남
+    - cron: '0 2 * * *' # 11:00 KST
   workflow_dispatch:
   push:
     branches: [main]
@@ -22,35 +25,70 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # 다시 실행(re-run)해도 예전 커밋이 아니라 최신 main에서 시작 (12/7 push 거절 원인)
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 10
+
+      - name: 오늘 갱신 여부
+        id: check
+        if: github.event_name == 'schedule'
+        run: |
+          updated=$(node -e "const f=require('./public/events.json');console.log(new Date(Date.parse(f.updatedAt)+9*3600e3).toISOString().slice(0,10))")
+          today=$(TZ=Asia/Seoul date +%F)
+          echo "마지막 갱신 $updated / 오늘 $today"
+          if [ "$updated" = "$today" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "오늘 이미 갱신됨 — 건너뜀"; fi
+
+      - uses: actions/setup-node@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           node-version: 24
           cache: npm
       - run: npm ci
+        if: steps.check.outputs.skip != 'true'
 
+      # 일부 출처가 실패해도 지난 결과를 유지하고 성공으로 끝남 (scripts/fetch.ts)
       - name: 수집
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
         run: npm run fetch
         env:
           SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
           KOPIS_API_KEY: ${{ secrets.KOPIS_API_KEY }}
           KCISA_API_KEY: ${{ secrets.KCISA_API_KEY }}
 
+      # 그사이 다른 커밋이 올라왔으면 받아서 합친 뒤 올림 (데이터 파일이 겹치면 이번 수집 결과를 씀)
       - name: 수집 결과 커밋
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add public/events.json scripts/cache
-          git diff --cached --quiet || git commit -m "data: $(TZ=Asia/Seoul date +%F) 전시·공연 갱신"
-          git push
+          git diff --cached --quiet && { echo "바뀐 데이터 없음"; exit 0; }
+          git commit -m "data: $(TZ=Asia/Seoul date +%F) 전시·공연 갱신"
+          for i in 1 2 3; do
+            git pull --rebase -X theirs origin "${{ github.ref_name }}" && git push && exit 0
+            echo "push 실패 ($i/3), 다시 시도"; sleep $((i * 10))
+          done
+          exit 1
 
       - run: npm run build
-      - uses: actions/upload-pages-artifact@v3
+        if: steps.check.outputs.skip != 'true'
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.check.outputs.skip != 'true'
         with:
           path: dist
+
+      # Pages 쪽 일시 장애(12/3 "artifact metadata failed")면 1분 뒤 한 번 더
       - id: deploy
+        if: steps.check.outputs.skip != 'true'
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - name: 배포 재시도 전 대기
+        if: steps.check.outputs.skip != 'true' && steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: deploy_retry
+        if: steps.check.outputs.skip != 'true' && steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4

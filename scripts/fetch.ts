@@ -43,7 +43,8 @@ for (const [source, key, run] of jobs) {
     console.log(`✓ ${source}: ${list.length}건 (예매 링크 ${withBooking}건) ${((Date.now() - t) / 1000).toFixed(0)}s`)
   } catch (e) {
     // 일시 장애로 목록이 통째로 사라지지 않도록 지난 결과 유지
-    const kept = prev.filter((p) => p.sources.length === 1 && p.sources[0] === source && p.end >= today)
+    // (다른 출처와 합쳐진 행사도 포함: 그 출처에서만 온 예매처가 빠지지 않게, 남은 출처의 새 데이터와 다시 병합됨)
+    const kept = prev.filter((p) => p.sources.includes(source) && p.end >= today)
     raw.push(...kept.map(({ firstSeenAt: _, ...rest }) => rest))
     const reason = e instanceof Error ? e.message : String(e)
     failed.push({ source, reason, kept: kept.length })
